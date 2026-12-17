@@ -23,8 +23,9 @@ async function query(node, sql, params) {
 const STATE_SQL = `
   SELECT r AS is_replica,
     (CASE WHEN r THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END - '0/0')::float8 AS applied,
-    (CASE WHEN r THEN pg_last_wal_receive_lsn() ELSE pg_current_wal_lsn() END - '0/0')::float8 AS received,
+    (CASE WHEN r THEN greatest(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()) ELSE pg_current_wal_lsn() END - '0/0')::float8 AS received,
     CASE WHEN r THEN pg_is_wal_replay_paused() ELSE false END AS paused,
+    CASE WHEN NOT r THEN ('x' || left(pg_walfile_name(pg_current_wal_lsn()), 8))::bit(32)::int END AS timeline,
     (SELECT sender_host FROM pg_stat_wal_receiver WHERE status = 'streaming') AS upstream,
     (SELECT count(*)::int FROM messages) AS total,
     (SELECT coalesce(json_agg(m), '[]') FROM
@@ -38,9 +39,6 @@ async function nodeState(name) {
     return { name, up: false };
   }
 }
-
-const livePrimaries = async () =>
-  (await Promise.all(NODES.map(nodeState))).filter(n => n.up && !n.is_replica).map(n => n.name);
 
 function docker(node, action) {
   return new Promise((resolve, reject) => {
@@ -58,6 +56,9 @@ function docker(node, action) {
 const actions = {
   async write(node, { text }) {
     if (typeof text !== 'string' || !text.trim() || text.length > 200) throw new Error('Enter 1 to 200 characters');
+    // Writes to a replaced primary would be thrown away when it rejoins
+    const state = nodes.find(n => n.name === node);
+    if (state?.timeline && state.timeline < leader?.timeline) throw new Error(`replaced by ${leader.name}, writes refused`);
     const [row] = await query(node, 'INSERT INTO messages (body) VALUES ($1) RETURNING id', [text.trim()]);
     return `${node} saved row #${row.id}. The change goes into its log, and the log streams to connected replicas.`;
   },
@@ -71,28 +72,89 @@ const actions = {
   },
   async stop(node) {
     await docker(node, 'stop');
-    return `${node} is offline. The other nodes keep the data they already have.`;
+    return `${node} was stopped. If it was the primary, a replica takes over in a few seconds.`;
   },
   async start(node) {
     await docker(node, 'start');
-    return `${node} is starting. A replica asks for the log from where it left off.`;
-  },
-  async promote(node) {
-    const live = await livePrimaries();
-    if (live.length) throw new Error(`${live.join(' and ')} still accepts writes. Stop it first, or two databases would accept different data.`);
-    const [{ ok }] = await query(node, 'SELECT pg_promote(true, 4) AS ok');
-    if (!ok) throw new Error(`${node} was asked to promote but has not finished yet`);
-    return `${node} is now the primary and accepts writes. Point the other replica at it with "Follow new primary".`;
-  },
-  async follow(node) {
-    const live = await livePrimaries();
-    if (live.length !== 1) throw new Error(`Need exactly one live primary to follow, found ${live.length}`);
-    // live[0] comes from NODES, so it is safe inside the SQL string
-    await query(node, `ALTER SYSTEM SET primary_conninfo = 'host=${live[0]} user=replicator password=replicator'`);
-    await query(node, 'SELECT pg_reload_conf()');
-    return `${node} was told to stream from ${live[0]}. An arrow appears once it connects.`;
+    return `${node} is starting. It will find the current primary, connect to it and catch up.`;
   },
 };
+
+// ---- Failover manager: what tools like Patroni do in production ----
+const FAILOVER_AFTER_MS = 3000;
+let nodes = [];          // latest state of every node
+let leader = null;       // newest primary seen so far: { name, timeline }
+let safe = [];           // replicas that were connected to the leader when it was last alive
+let leaderLostAt = null;
+let notice = '';
+const events = [];
+
+function log(text) {
+  console.log(text);
+  events.unshift({ time: Date.now(), text });
+  events.length = Math.min(events.length, 8);
+}
+
+async function tick() {
+  const before = Object.fromEntries(nodes.map(n => [n.name, n]));
+  nodes = await Promise.all(NODES.map(nodeState));
+  for (const n of nodes) {
+    if (before[n.name]?.up && !n.up) log(`${n.name} went offline`);
+  }
+
+  // Each promotion raises the timeline, so the highest timeline is the real primary
+  const primaries = nodes.filter(n => n.up && !n.is_replica).sort((a, b) => b.timeline - a.timeline);
+  const current = primaries[0];
+
+  if (current && current.timeline >= (leader?.timeline ?? 0)) {
+    if (current.name !== leader?.name) log(`${current.name} is the primary`);
+    leader = { name: current.name, timeline: current.timeline };
+    leaderLostAt = null;
+    notice = '';
+    safe = nodes.filter(n => n.upstream === leader.name).map(n => n.name);
+    for (const n of nodes) {
+      if (n.upstream === leader.name && before[n.name]?.upstream !== leader.name) {
+        log(`${n.name} is connected to ${leader.name} and receiving its log`);
+      }
+    }
+    // A replaced primary came back as a primary. Restarting it makes db/node.sh rejoin it as a replica.
+    for (const old of primaries.slice(1)) {
+      log(`${old.name} was replaced by ${leader.name}: restarting it as a replica`);
+      await docker(old.name, 'restart');
+    }
+    for (const n of nodes.filter(n => n.up && n.is_replica && n.upstream !== leader.name)) {
+      // leader.name comes from NODES, so it is safe inside the SQL string
+      await query(n.name, `ALTER SYSTEM SET primary_conninfo = 'host=${leader.name} user=replicator password=replicator'`);
+      await query(n.name, 'SELECT pg_reload_conf()');
+    }
+    return;
+  }
+
+  if (!leader) {
+    notice = 'Looking for a primary.';
+    return;
+  }
+  if (!leaderLostAt) {
+    leaderLostAt = Date.now();
+    log(`No answer from primary ${leader.name}. Waiting ${FAILOVER_AFTER_MS / 1000} seconds in case it returns`);
+  }
+  const best = nodes.filter(n => n.up && n.is_replica && safe.includes(n.name))
+    .sort((a, b) => b.received - a.received)[0];
+  if (!best) {
+    // Promoting a replica that missed writes would silently lose them
+    notice = `No up-to-date node is online, so nothing can take over safely. Start ${[leader.name, ...safe].join(' or ')}.`;
+    return;
+  }
+  notice = `Primary ${leader.name} is down. ${best.name} is about to take over.`;
+  if (Date.now() - leaderLostAt < FAILOVER_AFTER_MS) return;
+  log(`Promoting ${best.name}: it has received the most log`);
+  await query(best.name, 'SELECT pg_promote(true, 4)');
+}
+
+(async function manage() {
+  try { await tick(); } catch (err) { console.error('manager:', err.message); } // next tick retries
+  setTimeout(manage, 700);
+})();
 
 async function readJson(req) {
   let raw = '';
@@ -111,7 +173,7 @@ http.createServer(async (req, res) => {
     return res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(page);
   }
   if (req.method === 'GET' && req.url === '/api/state') {
-    return json(200, await Promise.all(NODES.map(nodeState)));
+    return json(200, { nodes, events, notice });
   }
   const [, api, node, action] = req.url.split('/');
   if (req.method !== 'POST' || api !== 'api' || !NODES.includes(node) || !Object.hasOwn(actions, action)) {

@@ -54,6 +54,8 @@
   button:disabled { opacity: .5; cursor: wait; }
   :focus-visible { outline: 3px solid var(--replica); outline-offset: 2px; }
   [hidden] { display: none !important; }
+  .log { margin-top: 32px; } .log h2 { font-size: 1.2rem; margin: 0 0 8px; }
+  #events { list-style: none; margin: 0; padding: 0; min-height: 12em; font-size: .9rem; font-variant-numeric: tabular-nums; }
   .guide { margin-top: 40px; } .guide h2 { font-size: 1.2rem; }
   .guide li { margin-bottom: 10px; max-width: 75ch; }
   @media (max-width: 640px) {
@@ -77,6 +79,11 @@
 
   <div id="stage"><svg id="wires" aria-hidden="true"></svg></div>
 
+  <section class="log">
+    <h2>What the failover manager did</h2>
+    <ul id="events"></ul>
+  </section>
+
   <section class="guide">
     <h2>Try these in order</h2>
     <ol>
@@ -84,8 +91,9 @@
       <li><b>Read-only.</b> Write to replica1. PostgreSQL refuses: only the primary may change data, so copies can't disagree.</li>
       <li><b>Lag.</b> Pause replica1 and write 3 rows to the primary. replica1 has <i>received</i> the log but not <i>applied</i> it, so anyone reading from it gets old data. Resume it.</li>
       <li><b>Replica failure.</b> Stop replica2, write more rows, then start it. It fetches only the part of the log it missed.</li>
-      <li><b>Failover.</b> Stop the primary. Reads still work, writes don't. Promote replica1, then press "Follow new primary" on replica2 and write to replica1. The row number jumps ahead by about 30: PostgreSQL logs ID counters in batches of 32, so a promoted replica skips the rest of the batch. No rows were lost.</li>
-      <li><b>Split brain.</b> Start the old primary again. It doesn't know it was replaced, so two databases now accept writes. Write to each and watch them disagree. Real systems must prevent this.</li>
+      <li><b>Automatic failover.</b> Stop the primary and watch. After 3 seconds the manager promotes the replica with the most log, and points the other one at it. Write to the new primary. The row number jumps by about 30: PostgreSQL logs ID counters in batches of 32. No rows were lost.</li>
+      <li><b>Automatic rejoin.</b> Start the old primary. It sees that it was replaced, copies the new primary's data and comes back as a replica. It does not take its old job back.</li>
+      <li><b>No safe replacement.</b> Stop both replicas, write a row, then stop the primary. Start one replica. The manager refuses to promote it, because it missed that row. Start the old primary to recover.</li>
     </ol>
     <p class="muted">To reset everything: <code>docker compose down -v &amp;&amp; docker compose up --build</code></p>
   </section>
@@ -105,8 +113,6 @@
       <button data-action="write">Write here</button>
       <button data-action="pause">Pause applying</button>
       <button data-action="resume">Resume applying</button>
-      <button data-action="promote">Promote to primary</button>
-      <button data-action="follow">Follow new primary</button>
       <button data-action="stop">Stop</button>
       <button data-action="start">Start</button>
     </div>
@@ -118,7 +124,7 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const stage = $('#stage'), wires = $('#wires'), text = $('#text');
 const SVG = 'http://www.w3.org/2000/svg';
 const cards = {}, seen = {};
-let last = [];
+let last = [], newestEvent;
 
 for (const name of ['primary', 'replica1', 'replica2']) {
   const card = cards[name] = $('#card').content.cloneNode(true).firstElementChild;
@@ -163,15 +169,24 @@ function describe(n, primary) {
   return `Streaming from ${n.upstream}. Read-only.` + stale;
 }
 
-function render(nodes) {
+function render({ nodes, events, notice }) {
   last = nodes;
   const primaries = nodes.filter(n => n.up && !n.is_replica);
   const primary = primaries.length === 1 ? primaries[0] : null;
 
-  const alert = primaries.length > 1 ? `Split brain: ${primaries.map(n => n.name).join(' and ')} both accept writes.`
-    : primaries.length === 0 ? 'No primary: reads work on live replicas, but nothing can be written.' : '';
+  const alert = primaries.length > 1
+    ? `Two primaries: ${primaries.map(n => n.name).join(' and ')}. The manager is fixing this.` : notice;
   if ($('#alert').textContent !== alert) $('#alert').textContent = alert;
   $('#alert').hidden = !alert;
+
+  if (events[0]?.time !== newestEvent) {
+    newestEvent = events[0]?.time;
+    $('#events').replaceChildren(...events.map(e => {
+      const li = document.createElement('li');
+      li.textContent = `${new Date(e.time).toLocaleTimeString()}  ${e.text}`;
+      return li;
+    }));
+  }
 
   for (const n of nodes) {
     const card = cards[n.name], isPrimary = n.up && !n.is_replica, isReplica = n.up && n.is_replica;
@@ -198,8 +213,6 @@ function render(nodes) {
     const show = {
       write: n.up, stop: n.up, start: !n.up,
       pause: isReplica && !n.paused, resume: isReplica && n.paused,
-      promote: isReplica && !primaries.length,
-      follow: isReplica && primary && n.upstream !== primary.name,
     };
     for (const b of card.querySelectorAll('button')) b.hidden = !show[b.dataset.action];
   }
