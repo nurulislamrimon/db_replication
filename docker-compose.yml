@@ -1,0 +1,57 @@
+x-postgres: &postgres
+  image: postgres:17-alpine
+  environment: &pgenv
+    POSTGRES_PASSWORD: postgres
+    POSTGRES_DB: demo
+
+x-replica: &replica
+  <<: *postgres
+  user: postgres
+  entrypoint: ["sh", "/replica.sh"]
+  depends_on:
+    primary: { condition: service_healthy }
+
+services:
+  primary:
+    <<: *postgres
+    container_name: dbreplica-primary
+    # wal_keep_size: keep old log around so a stopped replica can catch up later
+    command: postgres -c cluster_name=primary -c wal_keep_size=256MB
+    volumes:
+      - primary:/var/lib/postgresql/data
+      - ./db/primary-init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+    healthcheck:
+      # TCP on purpose: during first-time setup Postgres only listens on a socket
+      test: pg_isready -h 127.0.0.1 -U postgres
+      interval: 2s
+      retries: 30
+
+  replica1:
+    <<: *replica
+    container_name: dbreplica-replica1
+    environment: { <<: *pgenv, NODE_NAME: replica1 }
+    volumes:
+      - replica1:/var/lib/postgresql/data
+      - ./db/replica.sh:/replica.sh:ro
+
+  replica2:
+    <<: *replica
+    container_name: dbreplica-replica2
+    environment: { <<: *pgenv, NODE_NAME: replica2 }
+    volumes:
+      - replica2:/var/lib/postgresql/data
+      - ./db/replica.sh:/replica.sh:ro
+
+  app:
+    build: ./app
+    init: true
+    ports: ["127.0.0.1:3000:3000"]
+    volumes:
+      # Lets the Stop/Start buttons control containers. This is root-level access
+      # to Docker: fine for a local lab, never do it on a real server.
+      - /var/run/docker.sock:/var/run/docker.sock
+
+volumes:
+  primary:
+  replica1:
+  replica2:

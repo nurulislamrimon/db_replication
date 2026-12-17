@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Database replica lab</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#f3f5f4, #121716); --card: light-dark(#fff, #1b2220);
+    --text: light-dark(#17201d, #e6ecea); --muted: light-dark(#56635f, #9aa8a3);
+    --line: light-dark(#cfd8d4, #36423e);
+    --primary: light-dark(#0b6b52, #4fd1a5); --replica: light-dark(#2856a8, #8db4ff);
+    --warn: light-dark(#964900, #ffb764); --bad: light-dark(#b3261e, #ff9a92);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 1060px; margin: auto; padding: 28px 20px 60px; }
+  h1 { font-size: 1.6rem; margin: 0 0 4px; }
+  p { margin: 0; }
+  .muted { color: var(--muted); }
+  .compose { margin: 20px 0 12px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  input { font: inherit; padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: inherit; width: min(320px, 100%); }
+  #message { min-height: 3.2em; padding: 10px 14px; border-left: 4px solid var(--primary); background: var(--card); }
+  #message.error { border-color: var(--bad); }
+  #alert { margin-top: 10px; padding: 10px 14px; border: 2px solid var(--bad); color: var(--bad); font-weight: 600; }
+  #stage { position: relative; margin-top: 24px; display: grid; grid-template-columns: 1fr 1fr; gap: 90px 80px; }
+  #wires { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+  #wires path { fill: none; stroke: var(--primary); stroke-width: 3; stroke-dasharray: 8 8; animation: flow 1s linear infinite; }
+  #wires circle { fill: var(--primary); }
+  @keyframes flow { to { stroke-dashoffset: -16; } }
+  @media (prefers-reduced-motion: reduce) { #wires path { animation: none; } }
+  .node { position: relative; background: var(--card); border: 2px solid var(--replica); border-radius: 10px; padding: 16px; min-width: 0; }
+  .node[data-name=primary] { grid-column: 1 / -1; width: calc(50% - 40px); justify-self: center; }
+  .node.is-primary { border-color: var(--primary); }
+  .node.lagging { border-color: var(--warn); }
+  .node.down { border: 2px dashed var(--line); }
+  .head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+  .head h2 { font-size: 1.1rem; margin: 0; }
+  .role { font-weight: 600; color: var(--replica); }
+  .is-primary .role { color: var(--primary); }
+  .down .role { color: var(--muted); }
+  .status { margin: 4px 0 10px; min-height: 3em; }
+  .lagging .status { color: var(--warn); }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 0 14px; margin: 0 0 10px; font-size: .9rem; }
+  dt { color: var(--muted); } dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+  .rows { list-style: none; margin: 0 0 12px; padding: 0; height: 168px; border-top: 1px solid var(--line); font-size: .9rem; }
+  .rows li { height: 28px; line-height: 28px; border-bottom: 1px solid var(--line); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .rows li.new { animation: arrive 1.5s; }
+  @keyframes arrive { from { background: color-mix(in srgb, var(--primary) 45%, transparent); } }
+  .buttons { display: flex; gap: 8px; flex-wrap: wrap; }
+  button { font: inherit; font-size: .9rem; padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit; cursor: pointer; }
+  button:hover { border-color: currentColor; }
+  button:disabled { opacity: .5; cursor: wait; }
+  :focus-visible { outline: 3px solid var(--replica); outline-offset: 2px; }
+  [hidden] { display: none !important; }
+  .guide { margin-top: 40px; } .guide h2 { font-size: 1.2rem; }
+  .guide li { margin-bottom: 10px; max-width: 75ch; }
+  @media (max-width: 640px) {
+    #stage { grid-template-columns: 1fr; gap: 50px; }
+    .node[data-name=primary] { width: 100%; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>Database replica lab</h1>
+  <p class="muted">Three real PostgreSQL servers. The primary takes writes and streams its log of changes to the replicas.</p>
+
+  <div class="compose">
+    <label for="text">Row to write</label>
+    <input id="text" value="order 1" maxlength="200">
+    <span class="muted">then press "Write here" on a database</span>
+  </div>
+  <p id="message" role="status">Start by writing a row to the primary.</p>
+  <p id="alert" role="alert" hidden></p>
+
+  <div id="stage"><svg id="wires" aria-hidden="true"></svg></div>
+
+  <section class="guide">
+    <h2>Try these in order</h2>
+    <ol>
+      <li><b>Copying.</b> Write to the primary. The row shows up on both replicas, because they replay the same log.</li>
+      <li><b>Read-only.</b> Write to replica1. PostgreSQL refuses: only the primary may change data, so copies can't disagree.</li>
+      <li><b>Lag.</b> Pause replica1 and write 3 rows to the primary. replica1 has <i>received</i> the log but not <i>applied</i> it, so anyone reading from it gets old data. Resume it.</li>
+      <li><b>Replica failure.</b> Stop replica2, write more rows, then start it. It fetches only the part of the log it missed.</li>
+      <li><b>Failover.</b> Stop the primary. Reads still work, writes don't. Promote replica1, then press "Follow new primary" on replica2 and write to replica1. The row number jumps ahead by about 30: PostgreSQL logs ID counters in batches of 32, so a promoted replica skips the rest of the batch. No rows were lost.</li>
+      <li><b>Split brain.</b> Start the old primary again. It doesn't know it was replaced, so two databases now accept writes. Write to each and watch them disagree. Real systems must prevent this.</li>
+    </ol>
+    <p class="muted">To reset everything: <code>docker compose down -v &amp;&amp; docker compose up --build</code></p>
+  </section>
+</main>
+
+<template id="card">
+  <article class="node">
+    <div class="head"><h2></h2><span class="role"></span></div>
+    <p class="status"></p>
+    <dl>
+      <dt>Rows</dt><dd class="total"></dd>
+      <dt>Log received</dt><dd class="received"></dd>
+      <dt>Log applied</dt><dd class="applied"></dd>
+    </dl>
+    <ul class="rows"></ul>
+    <div class="buttons">
+      <button data-action="write">Write here</button>
+      <button data-action="pause">Pause applying</button>
+      <button data-action="resume">Resume applying</button>
+      <button data-action="promote">Promote to primary</button>
+      <button data-action="follow">Follow new primary</button>
+      <button data-action="stop">Stop</button>
+      <button data-action="start">Start</button>
+    </div>
+  </article>
+</template>
+
+<script>
+const $ = (sel, root = document) => root.querySelector(sel);
+const stage = $('#stage'), wires = $('#wires'), text = $('#text');
+const SVG = 'http://www.w3.org/2000/svg';
+const cards = {}, seen = {};
+let last = [];
+
+for (const name of ['primary', 'replica1', 'replica2']) {
+  const card = cards[name] = $('#card').content.cloneNode(true).firstElementChild;
+  card.dataset.name = name;
+  $('h2', card).textContent = name;
+  card.addEventListener('click', e => e.target.dataset.action && act(name, e.target));
+  stage.append(card);
+}
+
+function say(msg, isError) {
+  $('#message').textContent = msg;
+  $('#message').classList.toggle('error', !!isError);
+}
+
+async function act(name, button) {
+  const action = button.dataset.action;
+  button.disabled = true;
+  try {
+    const res = await fetch(`/api/${name}/${action}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: text.value }),
+    });
+    const body = await res.json();
+    say(body.message ?? body.error, !res.ok);
+    // "order 1" -> "order 2", so repeated writes are easy to tell apart
+    if (res.ok && action === 'write') text.value = text.value.replace(/\d+$/, n => +n + 1);
+  } catch {
+    say('The lab server did not answer. Is docker compose still running?', true);
+  }
+  button.disabled = false;
+}
+
+const bytes = n => n == null ? '–' : n.toLocaleString() + ' bytes';
+
+function describe(n, primary) {
+  if (!n.up) return 'Offline';
+  if (!n.is_replica) return 'Accepts reads and writes';
+  const behind = primary ? primary.total - n.total : 0;
+  const stale = behind > 0 ? ` ${behind} row${behind > 1 ? 's' : ''} behind: reads here are out of date.` : '';
+  if (n.paused) return 'Applying is paused.' + stale;
+  if (!n.upstream) return 'Not connected to a primary. Read-only.' + stale;
+  return `Streaming from ${n.upstream}. Read-only.` + stale;
+}
+
+function render(nodes) {
+  last = nodes;
+  const primaries = nodes.filter(n => n.up && !n.is_replica);
+  const primary = primaries.length === 1 ? primaries[0] : null;
+
+  const alert = primaries.length > 1 ? `Split brain: ${primaries.map(n => n.name).join(' and ')} both accept writes.`
+    : primaries.length === 0 ? 'No primary: reads work on live replicas, but nothing can be written.' : '';
+  if ($('#alert').textContent !== alert) $('#alert').textContent = alert;
+  $('#alert').hidden = !alert;
+
+  for (const n of nodes) {
+    const card = cards[n.name], isPrimary = n.up && !n.is_replica, isReplica = n.up && n.is_replica;
+    card.classList.toggle('is-primary', isPrimary);
+    card.classList.toggle('down', !n.up);
+    card.classList.toggle('lagging', isReplica && (n.paused || !n.upstream || (primary && n.total < primary.total)));
+    $('.role', card).textContent = isPrimary ? 'PRIMARY' : isReplica ? 'REPLICA' : 'OFFLINE';
+    $('.status', card).textContent = describe(n, primary);
+    $('.total', card).textContent = n.total ?? '–';
+    $('.received', card).textContent = bytes(n.received);
+    $('.applied', card).textContent = bytes(n.applied);
+
+    const newest = n.rows?.[0]?.id ?? 0, before = seen[n.name]?.newest;
+    if (!n.up) $('.rows', card).replaceChildren();
+    else if (newest !== before || !$('.rows', card).children.length) {
+      $('.rows', card).replaceChildren(...n.rows.map(r => {
+        const li = document.createElement('li');
+        li.textContent = `#${r.id}  ${r.body}`;
+        li.classList.toggle('new', before != null && r.id > before);
+        return li;
+      }));
+    }
+
+    const show = {
+      write: n.up, stop: n.up, start: !n.up,
+      pause: isReplica && !n.paused, resume: isReplica && n.paused,
+      promote: isReplica && !primaries.length,
+      follow: isReplica && primary && n.upstream !== primary.name,
+    };
+    for (const b of card.querySelectorAll('button')) b.hidden = !show[b.dataset.action];
+  }
+
+  drawWires();
+  for (const n of nodes) {
+    if (n.up && n.upstream && seen[n.name]?.received < n.received) pulse(n.name);
+    if (n.up) seen[n.name] = { newest: n.rows[0]?.id ?? 0, received: n.received };
+  }
+}
+
+// One arrow per replica that is really streaming, from its upstream to it
+function drawWires() {
+  const box = stage.getBoundingClientRect();
+  const live = new Set();
+  for (const n of last) {
+    if (!n.up || !n.upstream || !cards[n.upstream]) continue;
+    const a = cards[n.upstream].getBoundingClientRect(), b = cards[n.name].getBoundingClientRect();
+    const midX = r => r.left + r.width / 2 - box.left, midY = r => r.top + r.height / 2 - box.top;
+    let d;
+    if (a.bottom <= b.top) d = `M${midX(a)} ${a.bottom - box.top} L${midX(b)} ${b.top - box.top}`;
+    else if (b.bottom <= a.top) d = `M${midX(a)} ${a.top - box.top} L${midX(b)} ${b.bottom - box.top}`;
+    else if (a.left < b.left) d = `M${a.right - box.left} ${midY(a)} L${b.left - box.left} ${midY(b)}`;
+    else d = `M${a.left - box.left} ${midY(a)} L${b.right - box.left} ${midY(b)}`;
+    let path = $(`[data-to=${n.name}]`, wires);
+    if (!path) {
+      path = document.createElementNS(SVG, 'path');
+      path.dataset.to = n.name;
+      wires.append(path);
+    }
+    if (path.getAttribute('d') !== d) path.setAttribute('d', d);
+    live.add(n.name);
+  }
+  for (const p of wires.querySelectorAll('path')) if (!live.has(p.dataset.to)) p.remove();
+}
+
+// A dot travels down the arrow when new log data reached the replica
+function pulse(name) {
+  const path = $(`[data-to=${name}]`, wires);
+  if (!path || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const dot = document.createElementNS(SVG, 'circle');
+  dot.setAttribute('r', 8);
+  wires.append(dot);
+  const start = performance.now(), length = path.getTotalLength();
+  requestAnimationFrame(function step(now) {
+    const t = Math.min(Math.max((now - start) / 700, 0), 1), p = path.getPointAtLength(t * length);
+    dot.setAttribute('cx', p.x); dot.setAttribute('cy', p.y);
+    t < 1 ? requestAnimationFrame(step) : dot.remove();
+  });
+}
+
+addEventListener('resize', drawWires);
+
+(async function poll() {
+  try { render(await (await fetch('/api/state')).json()); }
+  catch { say('The lab server did not answer. Is docker compose still running?', true); }
+  setTimeout(poll, 700);
+})();
+</script>
+</body>
+</html>
